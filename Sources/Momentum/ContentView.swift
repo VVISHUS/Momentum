@@ -1,10 +1,11 @@
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable {
-    case focus, mine, waitingOnYou, waitingOnOthers, team, allOpen, closed, meetings, people
+    case plan, focus, mine, waitingOnYou, waitingOnOthers, team, allOpen, closed, deleted, meetings, people
 
     var title: String {
         switch self {
+        case .plan: return "Plan My Day"
         case .focus: return "Focus"
         case .mine: return "My Tasks"
         case .waitingOnYou: return "Waiting on You"
@@ -12,6 +13,7 @@ enum SidebarItem: String, Hashable, CaseIterable {
         case .team: return "Others' Tasks"
         case .allOpen: return "All Open"
         case .closed: return "Done & Cancelled"
+        case .deleted: return "Recently Deleted"
         case .meetings: return "Meetings"
         case .people: return "People"
         }
@@ -19,6 +21,7 @@ enum SidebarItem: String, Hashable, CaseIterable {
 
     var symbol: String {
         switch self {
+        case .plan: return "calendar.day.timeline.left"
         case .focus: return "scope"
         case .mine: return "person.crop.circle"
         case .waitingOnYou: return "hourglass.badge.plus"
@@ -26,6 +29,7 @@ enum SidebarItem: String, Hashable, CaseIterable {
         case .team: return "person.2"
         case .allOpen: return "tray.full"
         case .closed: return "checkmark.circle"
+        case .deleted: return "trash"
         case .meetings: return "text.bubble"
         case .people: return "person.3"
         }
@@ -34,13 +38,15 @@ enum SidebarItem: String, Hashable, CaseIterable {
 
 struct ContentView: View {
     @EnvironmentObject private var store: Store
-    @State private var selection: SidebarItem = .focus
+    @EnvironmentObject private var timer: FocusTimer
+    @State private var selection: SidebarItem = .plan
     @State private var showIngest = false
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
                 Section {
+                    row(.plan, count: nil)
                     row(.focus, count: nil)
                     row(.mine, count: store.myOpen.count)
                     row(.waitingOnYou, count: store.blockingOthers.count, alert: true)
@@ -50,6 +56,7 @@ struct ContentView: View {
                     row(.team, count: store.othersOpen.count)
                     row(.allOpen, count: store.allOpen.count)
                     row(.closed, count: nil)
+                    row(.deleted, count: store.data.deletedTasks.isEmpty ? nil : store.data.deletedTasks.count)
                 }
                 Section("Sources") {
                     row(.meetings, count: store.data.meetings.count)
@@ -58,24 +65,62 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 220)
             .safeAreaInset(edge: .bottom) {
-                Button {
-                    showIngest = true
-                } label: {
-                    Label("Process Meeting Notes", systemImage: "wand.and.stars")
-                        .frame(maxWidth: .infinity)
+                VStack(spacing: 0) {
+                    TimerBanner()
+                    Button {
+                        showIngest = true
+                    } label: {
+                        Label("Process Meeting Notes", systemImage: "wand.and.stars")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.large)
+                    .buttonStyle(.borderedProminent)
+                    .help("Turn meeting notes, transcripts or images into tasks (⇧⌘N)")
+                    .padding([.horizontal, .top], 12)
+
+                    SettingsLink {
+                        Label("Settings", systemImage: "gearshape")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Gemini key, model, usage and quota (⌘,)")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
                 }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .padding(12)
             }
         } detail: {
             detail
                 .id(selection)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openProcessNotes)) { _ in showIngest = true }
+        // New day: build today's plan, carrying over unfinished tasks to the morning.
+        .onAppear { store.ensureTodayPlan() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            store.ensureTodayPlan()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.ensureTodayPlan()
+        }
         .sheet(isPresented: $showIngest) {
             IngestView()
                 .environmentObject(store)
+        }
+        .alert("Time's up", isPresented: Binding(
+            get: { timer.finished != nil }, set: { if !$0 { timer.finished = nil } }
+        )) {
+            if let f = timer.finished, let t = store.task(f.taskId) {
+                if t.status.isOpen {
+                    Button("Mark Done") { store.toggleDone(t.id); timer.finished = nil }
+                }
+                Button("Another 15 min") { timer.start(taskId: t.id, minutes: 15) }
+            }
+            Button("OK", role: .cancel) { timer.finished = nil }
+        } message: {
+            if let f = timer.finished, let t = store.task(f.taskId) {
+                Text("You spent \(TimeText.spent(f.seconds)) on \(t.key) “\(t.title)”. Total so far: \(TimeText.spent(t.timeSpent)).")
+            }
         }
         .alert("Couldn't save", isPresented: .constant(store.saveError != nil)) {
             Button("OK") { store.saveError = nil }
@@ -93,6 +138,8 @@ struct ContentView: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
+        case .plan:
+            PlanView()
         case .focus:
             TaskBoardView(title: "Focus", sections: focusSections,
                           emptyTitle: "Nothing on your plate",
@@ -118,6 +165,8 @@ struct ContentView: View {
         case .closed:
             TaskBoardView(title: "Done & Cancelled", sections: [TaskSection(id: "closed", title: nil, tasks: store.closed)],
                           emptyTitle: "Nothing closed yet", emptyMessage: "")
+        case .deleted:
+            DeletedTasksView()
         case .meetings:
             MeetingsView()
         case .people:
@@ -156,4 +205,9 @@ struct ContentView: View {
             }
             .sorted { ($0.title ?? "") < ($1.title ?? "") }
     }
+}
+
+extension Notification.Name {
+    /// Sent by the File menu's "Process Meeting Notes…" command.
+    static let openProcessNotes = Notification.Name("openProcessNotes")
 }

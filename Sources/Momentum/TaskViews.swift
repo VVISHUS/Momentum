@@ -18,6 +18,8 @@ struct TaskBoardView: View {
     @State private var selection: UUID?
     @State private var showInspector = true
     @State private var emailRequest: EmailRequest?
+    @State private var deletePrompt: DeletePrompt?
+    @EnvironmentObject private var timer: FocusTimer
 
     private var isEmpty: Bool { sections.allSatisfy { $0.tasks.isEmpty } }
 
@@ -27,6 +29,12 @@ struct TaskBoardView: View {
                 Section {
                     ForEach(section.tasks) { task in
                         TaskRow(task: task).tag(task.id)
+                            .contextMenu {
+                                if let m = task.estimateMinutes, task.status.isOpen, !timer.isActive(task.id) {
+                                    Button("Start \(TimeText.minutes(m)) Timer") { timer.start(taskId: task.id, minutes: m) }
+                                }
+                                Button("Delete…", role: .destructive) { askDelete(task) }
+                            }
                     }
                 } header: {
                     if let t = section.title {
@@ -85,16 +93,27 @@ struct TaskBoardView: View {
             }
         }
         .onDeleteCommand {
-            if let id = selection { store.deleteTask(id); selection = nil }
+            if let id = selection, let t = store.task(id) { askDelete(t) }
         }
+        .doubleConfirm($deletePrompt)
         .sheet(item: $emailRequest) { req in
             EmailComposerView(request: req).environmentObject(store)
         }
     }
 }
 
+extension TaskBoardView {
+    fileprivate func askDelete(_ task: TrackedTask) {
+        deletePrompt = .moveToDeleted(task) {
+            if selection == task.id { selection = nil }
+            store.deleteTask(task.id)
+        }
+    }
+}
+
 struct TaskRow: View {
     @EnvironmentObject private var store: Store
+    @EnvironmentObject private var timer: FocusTimer
     let task: TrackedTask
 
     var body: some View {
@@ -143,6 +162,13 @@ struct TaskRow: View {
                 Label(DateFormat.friendly(due), systemImage: "calendar")
                     .foregroundStyle(task.isOverdue ? .red : .secondary)
             }
+            if timer.isActive(task.id) {
+                Label(TimeText.clock(timer.remaining), systemImage: timer.isPaused ? "pause.circle.fill" : "timer")
+                    .monospacedDigit()
+                    .foregroundStyle(timer.isPaused ? Color.orange : Color.accentColor)
+            } else if let m = task.estimateMinutes, task.status.isOpen {
+                Label("~\(TimeText.minutes(m))", systemImage: "timer")
+            }
             if task.priority.rank >= Priority.high.rank {
                 Label(task.priority.label, systemImage: "flag.fill")
                     .foregroundStyle(task.priority == .urgent ? .red : .orange)
@@ -177,8 +203,12 @@ struct TaskRow: View {
 struct TaskDetailView: View {
     @EnvironmentObject private var store: Store
     let taskId: UUID
+    @EnvironmentObject private var timer: FocusTimer
     @State private var newNote = ""
     @State private var emailRequest: EmailRequest?
+    @State private var deletePrompt: DeletePrompt?
+    @State private var suggesting = false
+    @State private var suggestion: String?
 
     var body: some View {
         if let task = store.binding(for: taskId) {
@@ -186,6 +216,7 @@ struct TaskDetailView: View {
                 .sheet(item: $emailRequest) { req in
                     EmailComposerView(request: req).environmentObject(store)
                 }
+                .doubleConfirm($deletePrompt)
         }
     }
 
@@ -223,6 +254,8 @@ struct TaskDetailView: View {
                     ), displayedComponents: .date)
                 }
             }
+
+            timeSection(task)
 
             Section("Details") {
                 TextEditor(text: task.details)
@@ -286,12 +319,125 @@ struct TaskDetailView: View {
             }
 
             Section {
-                Button("Delete Task", role: .destructive) {
-                    store.deleteTask(t.id)
+                Button("Delete Task…", role: .destructive) {
+                    let id = t.id
+                    deletePrompt = .moveToDeleted(t) { store.deleteTask(id) }
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: Time
+
+    private static let presets = [15, 30, 45, 60, 90, 120, 180, 240]
+
+    @ViewBuilder
+    private func timeSection(_ task: Binding<TrackedTask>) -> some View {
+        let t = task.wrappedValue
+        Section {
+            HStack {
+                Text("Suggested time")
+                Spacer()
+                TextField("min", text: Binding(
+                    get: { t.estimateMinutes.map(String.init) ?? "" },
+                    set: { raw in
+                        let digits = raw.filter(\.isNumber)
+                        task.wrappedValue.estimateMinutes = digits.isEmpty ? nil : min(2400, max(1, Int(digits) ?? 1))
+                    }
+                ))
+                .frame(width: 52)
+                .multilineTextAlignment(.trailing)
+                Text("min").foregroundStyle(.secondary)
+                Menu {
+                    ForEach(Self.presets, id: \.self) { m in
+                        Button(TimeText.minutes(m)) { task.wrappedValue.estimateMinutes = m }
+                    }
+                } label: {
+                    Image(systemName: "clock")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Pick a duration")
+                Button {
+                    suggestTime(task)
+                } label: {
+                    if suggesting { ProgressView().controlSize(.small) } else { Image(systemName: "sparkles") }
+                }
+                .buttonStyle(.borderless)
+                .disabled(suggesting)
+                .help("Ask Gemini to suggest a time")
+            }
+            if let suggestion {
+                Text(suggestion).font(.caption).foregroundStyle(.red)
+            }
+            if let info = t.estimateInfo {
+                EstimateInfoView(info: info, current: t.estimateMinutes)
+            }
+
+            if timer.isActive(t.id) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(TimeText.clock(timer.remaining))
+                            .font(.system(size: 34, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(timer.isPaused ? Color.orange : Color.primary)
+                        if timer.isPaused { Text("Paused").foregroundStyle(.orange) }
+                        Spacer()
+                    }
+                    ProgressView(value: timer.progress)
+                    HStack {
+                        TimerControls()
+                        Spacer()
+                        Button("Done") {
+                            timer.stop()
+                            task.wrappedValue.status = .done
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .help("Stop the timer, log the time and mark the task done")
+                    }
+                }
+                .padding(.vertical, 4)
+            } else if t.status.isOpen {
+                Button {
+                    if let m = t.estimateMinutes { timer.start(taskId: t.id, minutes: m) }
+                } label: {
+                    Label(t.estimateMinutes.map { "Start \(TimeText.minutes($0)) Timer" } ?? "Set a suggested time to start the timer",
+                          systemImage: "play.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(t.estimateMinutes == nil)
+                if let s = timer.session, s.taskId != t.id, let other = store.task(s.taskId) {
+                    Text("Starting will stop the timer on \(other.key) and log its time.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if t.timeSpent > 0 {
+                LabeledContent("Time spent", value: TimeText.spent(t.timeSpent)
+                    + (t.estimateMinutes.map { " of ~\(TimeText.minutes($0))" } ?? ""))
+            }
+        } header: {
+            Text("Time")
+        }
+    }
+
+    private func suggestTime(_ task: Binding<TrackedTask>) {
+        let t = task.wrappedValue
+        let owners = store.ownersDetail(t)
+        suggesting = true
+        suggestion = nil
+        Task {
+            do {
+                let r = try await TimeEstimator.suggest(for: t, owners: owners)
+                task.wrappedValue.estimateMinutes = r.minutes
+                task.wrappedValue.estimateInfo = r
+            } catch {
+                suggestion = error.localizedDescription
+            }
+            suggesting = false
+        }
     }
 
     // MARK: Owners
@@ -401,5 +547,40 @@ struct TaskDetailView: View {
         guard !text.isEmpty, let b = store.binding(for: taskId) else { return }
         b.wrappedValue.notes.append(TaskNote(text: text))
         newNote = ""
+    }
+}
+
+/// Shows why Gemini suggested a task's time, and its thought summary when there is one.
+struct EstimateInfoView: View {
+    let info: EstimateInfo
+    let current: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "sparkles").foregroundStyle(.purple)
+                Text("Gemini suggested ~\(TimeText.minutes(info.minutes))" + (current != nil && current != info.minutes ? " (you changed it)" : ""))
+                    .font(.caption.weight(.semibold))
+            }
+            if !info.reason.isEmpty {
+                Text(info.reason).font(.caption).textSelection(.enabled)
+            }
+            if !info.thoughts.isEmpty {
+                DisclosureGroup("Gemini's reasoning") {
+                    Text(info.thoughts).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption)
+            }
+            Text(provenance).font(.caption2).foregroundStyle(.tertiary)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var provenance: String {
+        let from = info.source == .meetingAgent ? "From meeting notes" + (info.meetingTitle.map { " “\($0)”" } ?? "") : "Asked from the task"
+        return "\(from) · \(info.model) · \(info.date.formatted(date: .abbreviated, time: .shortened))"
     }
 }

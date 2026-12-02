@@ -129,6 +129,14 @@ struct TrackedTask: Codable, Identifiable, Hashable {
     var notes: [TaskNote] = []
     var createdAt = Date()
     var updatedAt = Date()
+    /// Suggested focused-work time in minutes; the timer counts down from this.
+    var estimateMinutes: Int?
+    /// Why Gemini suggested that time (kept even if you change the minutes later).
+    var estimateInfo: EstimateInfo?
+    /// Total time logged with the timer, in seconds.
+    var timeSpent: TimeInterval = 0
+    /// Set while the task sits in Recently Deleted.
+    var deletedAt: Date?
 
     init(number: Int, title: String, ownerId: UUID? = nil) {
         self.number = number
@@ -138,6 +146,7 @@ struct TrackedTask: Codable, Identifiable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case id, number, title, details, owners, status, priority, dueDate, blockedBy, meetingIds, notes, createdAt, updatedAt
+        case estimateMinutes, estimateInfo, timeSpent, deletedAt
     }
     private enum LegacyKeys: String, CodingKey { case ownerId }
 
@@ -155,6 +164,10 @@ struct TrackedTask: Codable, Identifiable, Hashable {
         notes = try c.value(.notes, [])
         createdAt = try c.value(.createdAt, Date())
         updatedAt = try c.value(.updatedAt, Date())
+        estimateMinutes = try c.decodeIfPresent(Int.self, forKey: .estimateMinutes)
+        estimateInfo = try? c.decodeIfPresent(EstimateInfo.self, forKey: .estimateInfo)
+        timeSpent = try c.value(.timeSpent, 0)
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
         if let owners = try c.decodeIfPresent([Ownership].self, forKey: .owners) {
             self.owners = owners
         } else {
@@ -175,6 +188,24 @@ struct TrackedTask: Codable, Identifiable, Hashable {
     }
 }
 
+/// A time estimate from Gemini, with its explanation.
+struct EstimateInfo: Codable, Hashable {
+    enum Source: String, Codable {
+        case meetingAgent = "meeting_agent"   // set while processing meeting notes
+        case estimateButton = "estimate_button" // ✨ in the task, or "Estimate with Gemini" in Plan My Day
+    }
+    var minutes: Int
+    /// Gemini's one-line justification.
+    var reason: String
+    /// Gemini's thought summary, when the model returns one (many Flash-Lite calls don't).
+    var thoughts: String = ""
+    var source: Source
+    var model: String
+    var date = Date()
+    /// Meeting the estimate came from, for meetingAgent.
+    var meetingTitle: String?
+}
+
 struct Meeting: Codable, Identifiable, Hashable {
     var id = UUID()
     var title: String
@@ -185,6 +216,10 @@ struct Meeting: Codable, Identifiable, Hashable {
     var processedAt = Date()
     /// Image file names inside the meeting's attachment folder.
     var attachments: [String] = []
+    /// Gemini model used, number of generateContent calls in the run, and the model's thought summaries (if any).
+    var model = ""
+    var geminiCalls = 0
+    var reasoning = ""
 
     init(title: String, date: Date, text: String, summary: String, changeCount: Int) {
         self.title = title
@@ -204,6 +239,9 @@ struct Meeting: Codable, Identifiable, Hashable {
         changeCount = try c.value(.changeCount, 0)
         processedAt = try c.value(.processedAt, Date())
         attachments = try c.value(.attachments, [])
+        model = try c.value(.model, "")
+        geminiCalls = try c.value(.geminiCalls, 0)
+        reasoning = try c.value(.reasoning, "")
     }
 }
 
@@ -211,6 +249,10 @@ struct StoreData: Codable {
     var people: [Person] = []
     var tasks: [TrackedTask] = []
     var meetings: [Meeting] = []
+    /// Tasks in Recently Deleted (restorable). Kept apart so every other view ignores them.
+    var deletedTasks: [TrackedTask] = []
+    /// Day plans, one per date (yyyy-MM-dd). Only the last couple of weeks are kept.
+    var plans: [DayPlan] = []
     var nextNumber = 1
 
     init() {}
@@ -220,7 +262,79 @@ struct StoreData: Codable {
         people = try c.value(.people, [])
         tasks = try c.value(.tasks, [])
         meetings = try c.value(.meetings, [])
+        deletedTasks = try c.value(.deletedTasks, [])
+        plans = (try? c.value(.plans, [DayPlan]())) ?? []
         nextNumber = try c.value(.nextNumber, 1)
+    }
+}
+
+// MARK: - Day plan
+
+/// A meeting (or any fixed busy time) the user adds to a day. Times are minutes after midnight.
+struct PlanMeeting: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var title: String
+    var start: Int
+    var end: Int
+}
+
+/// One person to check on, with the tasks and why.
+struct FollowUp: Codable, Hashable {
+    struct Item: Codable, Hashable {
+        var taskId: UUID
+        var reason: String
+    }
+    var personId: UUID
+    var items: [Item]
+}
+
+enum PlanBlockKind: String, Codable {
+    case task, followUp, lunch, meeting, free
+}
+
+struct PlanBlock: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var kind: PlanBlockKind
+    /// Minutes after midnight.
+    var start: Int
+    var end: Int
+    var title = ""
+    var taskId: UUID?
+    var meetingId: UUID?
+    /// "Part 1 of 2" when a task is split around meetings or lunch.
+    var part: Int?
+    var parts: Int?
+    /// Planned on an earlier day but not finished.
+    var carriedOver = false
+    var followUps: [FollowUp] = []
+
+    var minutes: Int { end - start }
+}
+
+struct DayPlan: Codable, Identifiable {
+    /// yyyy-MM-dd
+    var id: String
+    var dayStart = 600
+    var dayEnd = 1080
+    var lunchStart = 840
+    var lunchEnd = 900
+    var meetings: [PlanMeeting] = []
+    var blocks: [PlanBlock] = []
+    /// Tasks that didn't (fully) fit in the day.
+    var overflow: [UUID] = []
+    /// Task order chosen with the up/down buttons; wins over the automatic order.
+    var manualOrder: [UUID] = []
+    /// Tasks taken out of this day's plan.
+    var skipped: [UUID] = []
+    /// Minutes already worked per task today, credited when a re-plan cuts a running block.
+    var credited: [UUID: Int] = [:]
+    var plannedAt = Date()
+
+    var date: Date { DateFormat.ymd.date(from: id) ?? Calendar.current.startOfDay(for: Date()) }
+
+    /// "10:00 AM" for minutes after midnight on this plan's date.
+    func clock(_ minutes: Int) -> String {
+        Calendar.current.date(byAdding: .minute, value: minutes, to: date)!.formatted(date: .omitted, time: .shortened)
     }
 }
 
@@ -229,6 +343,27 @@ struct ImageAttachment: Identifiable {
     let id = UUID()
     let name: String
     let jpeg: Data
+}
+
+enum TimeText {
+    /// "45m", "1h 30m", "2h".
+    static func minutes(_ m: Int) -> String {
+        let h = m / 60, r = m % 60
+        if h == 0 { return "\(r)m" }
+        return r == 0 ? "\(h)h" : "\(h)h \(r)m"
+    }
+
+    /// Rounded down to minutes; under a minute shows "<1m".
+    static func spent(_ seconds: TimeInterval) -> String {
+        seconds < 60 ? "<1m" : minutes(Int(seconds / 60))
+    }
+
+    /// Countdown clock, e.g. "24:59" or "1:04:59".
+    static func clock(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.rounded(.up)))
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    }
 }
 
 enum DateFormat {

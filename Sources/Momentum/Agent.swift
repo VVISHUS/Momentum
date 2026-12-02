@@ -27,6 +27,8 @@ struct TaskDraft {
     var status: TaskStatus
     var priority: Priority
     var due: Date?
+    var estimateMinutes: Int?
+    var estimateReason = ""
 }
 
 struct TaskPatch {
@@ -38,11 +40,13 @@ struct TaskPatch {
     var priority: Priority?
     var due: Date?
     var clearDue = false
+    var estimateMinutes: Int?
+    var estimateReason = ""
     var note: String?
 
     var isEmpty: Bool {
         title == nil && details == nil && owners == nil && status == nil && priority == nil
-            && due == nil && !clearDue && note == nil
+            && due == nil && !clearDue && estimateMinutes == nil && note == nil
     }
 }
 
@@ -81,6 +85,12 @@ final class MeetingAgent: ObservableObject {
     @Published var changes: [ProposedChange] = []
     @Published var summary = ""
     @Published var step = 0
+    /// Thought summaries Gemini returned during the run (empty when the model doesn't send any).
+    @Published var reasoning: [String] = []
+    /// Model used for the last run.
+    private(set) var model = ""
+    /// Successful generateContent calls in the last run.
+    private(set) var geminiCalls = 0
 
     private var store: Store!
     private var newCounter = 0
@@ -104,6 +114,9 @@ final class MeetingAgent: ObservableObject {
         log = []
         changes = []
         summary = ""
+        reasoning = []
+        model = client.model
+        geminiCalls = 0
         newCounter = 0
         step = 0
         trace(.init(symbol: "sparkles", text: "Using \(client.model)"))
@@ -142,8 +155,12 @@ final class MeetingAgent: ObservableObject {
                     "contents": contents,
                     "tools": [["functionDeclarations": Self.toolDeclarations]],
                     "toolConfig": ["functionCallingConfig": ["mode": "AUTO"]],
+                    "generationConfig": ["thinkingConfig": ["includeThoughts": true]],
                 ]
-                let response = try await client.generateContent(body)
+                let response = try await client.generateContent(body, feature: .meetingAgent)
+                geminiCalls += 1
+                let thought = GeminiClient.thoughts(in: response)
+                if !thought.isEmpty { reasoning.append("Step \(step): \(thought)") }
                 try Task.checkCancellation()
 
                 guard let candidate = (response["candidates"] as? [[String: Any]])?.first else {
@@ -246,9 +263,13 @@ final class MeetingAgent: ObservableObject {
         6. Convert relative deadlines ("by Friday", "next week", "EOD") into YYYY-MM-DD based on the meeting \
         date. Do not invent deadlines that weren't mentioned.
         7. Only track real commitments. Skip brainstorming, vague ideas and FYIs.
-        8. Give every change a short evidence quote or paraphrase from the input (for images, say which image).
-        9. If a tool returns an error, fix the call and retry.
-        10. When everything is captured, call finish with a short summary for the user (2–5 lines): what's new \
+        8. Give every new task estimate_minutes: a realistic estimate of focused working time the owner needs \
+        (e.g. 15 for a quick reply, 30–60 for a small change, 120–240 for a larger piece of work). The user starts \
+        a countdown timer from it, so estimate the hands-on effort, not the calendar time until the deadline. \
+        Always add estimate_reason: one short sentence on why that much time.
+        9. Give every change a short evidence quote or paraphrase from the input (for images, say which image).
+        10. If a tool returns an error, fix the call and retry.
+        11. When everything is captured, call finish with a short summary for the user (2–5 lines): what's new \
         for them, who is waiting on them, and what they are waiting on.
         """
     }
@@ -260,6 +281,8 @@ final class MeetingAgent: ObservableObject {
         let priorityEnum = Priority.allCases.map(\.rawValue)
         func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
         let evidence = str("Short quote or paraphrase from the input that justifies this change.")
+        let estimate: [String: Any] = ["type": "integer", "description": "Suggested focused working time in minutes (5–2400), e.g. 30 or 90."]
+        let estimateReason = str("One short sentence explaining the estimate_minutes, e.g. 'Small config change plus a quick test run'.")
         let owners: [String: Any] = [
             "type": "array",
             "description": "Everyone responsible for the task, primary owner first.",
@@ -308,10 +331,12 @@ final class MeetingAgent: ObservableObject {
                         "status": ["type": "string", "enum": statusEnum, "description": "Defaults to todo."],
                         "priority": ["type": "string", "enum": priorityEnum, "description": "Defaults to medium."],
                         "due_date": str("Deadline as YYYY-MM-DD, only if one was mentioned."),
+                        "estimate_minutes": estimate,
+                        "estimate_reason": estimateReason,
                         "evidence": evidence,
                         "confirmed_not_duplicate": ["type": "boolean", "description": "Set true if you were warned about similar tasks and checked that this is genuinely different work."],
                     ],
-                    "required": ["title", "owners", "evidence"],
+                    "required": ["title", "owners", "estimate_minutes", "estimate_reason", "evidence"],
                 ],
             ],
             [
@@ -327,6 +352,8 @@ final class MeetingAgent: ObservableObject {
                         "status": ["type": "string", "enum": statusEnum],
                         "priority": ["type": "string", "enum": priorityEnum],
                         "due_date": str("New deadline YYYY-MM-DD, or 'none' to clear it."),
+                        "estimate_minutes": estimate,
+                        "estimate_reason": estimateReason,
                         "note": str("One-line progress note to add to the task's history, e.g. 'Draft shared, waiting for review'."),
                         "evidence": evidence,
                     ],
@@ -520,6 +547,8 @@ final class MeetingAgent: ObservableObject {
             "priority": t.priority.rawValue,
         ]
         if let due = t.dueDate { d["due_date"] = DateFormat.ymd.string(from: due) }
+        if let m = t.estimateMinutes { d["estimate_minutes"] = m }
+        if let r = t.estimateInfo?.reason, !r.isEmpty { d["estimate_reason"] = r }
         let blockers = t.blockedBy.compactMap { store.task($0) }
         if !blockers.isEmpty { d["blocked_by"] = blockers.map { "\($0.key) (\(store.ownerName($0)), \($0.status.rawValue))" } }
         let dependents = store.tasks.filter { $0.blockedBy.contains(t.id) }
@@ -539,6 +568,8 @@ final class MeetingAgent: ObservableObject {
             "status": d.status.rawValue, "priority": d.priority.rawValue, "proposed_this_session": true,
         ]
         if let due = d.due { out["due_date"] = DateFormat.ymd.string(from: due) }
+        if let m = d.estimateMinutes { out["estimate_minutes"] = m }
+        if !d.estimateReason.isEmpty { out["estimate_reason"] = d.estimateReason }
         if !d.details.isEmpty { out["details"] = d.details }
         return out
     }
@@ -625,6 +656,15 @@ final class MeetingAgent: ObservableObject {
         return (v, nil)
     }
 
+    private func parseEstimate(_ args: [String: Any]) -> (value: Int?, error: String?) {
+        guard let raw = args["estimate_minutes"] else { return (nil, nil) }
+        var m: Int?
+        if let n = raw as? NSNumber { m = Int(n.doubleValue.rounded()) }
+        else if let str = raw as? String { m = Int(str.filter(\.isNumber)) }
+        guard let v = m, (1...2400).contains(v) else { return (nil, "estimate_minutes must be a whole number of minutes between 1 and 2400.") }
+        return (max(5, v), nil)
+    }
+
     private func parsePriority(_ args: [String: Any]) -> (value: Priority?, error: String?) {
         guard let s = string(args, "priority") else { return (nil, nil) }
         guard let v = Priority(rawValue: s.lowercased()) else {
@@ -649,6 +689,8 @@ final class MeetingAgent: ObservableObject {
         if let e = ps.error { return ["error": e] }
         let pp = parsePriority(args)
         if let e = pp.error { return ["error": e] }
+        let pe = parseEstimate(args)
+        if let e = pe.error { return ["error": e] }
 
         let similar = similarOpenTasks(to: title)
         if !similar.isEmpty && (args["confirmed_not_duplicate"] as? Bool) != true {
@@ -662,7 +704,8 @@ final class MeetingAgent: ObservableObject {
         let key = "NEW-\(newCounter)"
         let draft = TaskDraft(
             title: title, details: string(args, "details") ?? "", owners: owners,
-            status: ps.value ?? .todo, priority: pp.value ?? .medium, due: due
+            status: ps.value ?? .todo, priority: pp.value ?? .medium, due: due, estimateMinutes: pe.value,
+            estimateReason: string(args, "estimate_reason") ?? ""
         )
         changes.append(ProposedChange(kind: .createTask(tempKey: key, draft: draft), evidence: string(args, "evidence") ?? ""))
         trace(.init(symbol: "plus.circle", text: "Proposed \(key) “\(title)” → \(owners.map(\.label).joined(separator: ", "))"))
@@ -693,6 +736,10 @@ final class MeetingAgent: ObservableObject {
             else if let parsed = DateFormat.ymd.date(from: d) { patch.due = parsed }
             else { return ["error": "due_date must be YYYY-MM-DD or 'none'."] }
         }
+        let pe = parseEstimate(args)
+        if let e = pe.error { return ["error": e] }
+        patch.estimateMinutes = pe.value
+        if pe.value != nil { patch.estimateReason = string(args, "estimate_reason") ?? "" }
         guard !patch.isEmpty else { return ["error": "Nothing to update — pass at least one field to change."] }
         let evidence = string(args, "evidence") ?? ""
 
@@ -706,6 +753,7 @@ final class MeetingAgent: ObservableObject {
             if let v = patch.status { d.status = v }
             if let v = patch.priority { d.priority = v }
             if patch.clearDue { d.due = nil } else if let v = patch.due { d.due = v }
+            if let v = patch.estimateMinutes { d.estimateMinutes = v; d.estimateReason = patch.estimateReason }
             changes[i].kind = .createTask(tempKey: k, draft: d)
             trace(.init(symbol: "pencil", text: "Amended \(k)"))
             return ["updated": k]
@@ -789,6 +837,7 @@ final class MeetingAgent: ObservableObject {
             var bits = ["\(ownerLabel): \(d.owners.map(\.label).joined(separator: ", "))", d.priority.label]
             if d.status != .todo { bits.append(d.status.label) }
             if let due = d.due { bits.append("Due \(DateFormat.friendly(due))") }
+            if let m = d.estimateMinutes { bits.append("~\(TimeText.minutes(m))") }
             return ("plus.circle.fill", "\(k)  \(d.title)", bits.joined(separator: " · "))
         case let .updateTask(id, p):
             let t = store.task(id)
@@ -797,6 +846,7 @@ final class MeetingAgent: ObservableObject {
             if let v = p.owners { bits.append("Owners → \(v.map(\.label).joined(separator: ", "))") }
             if let v = p.priority { bits.append("Priority → \(v.label)") }
             if p.clearDue { bits.append("Clear due date") } else if let v = p.due { bits.append("Due → \(DateFormat.friendly(v))") }
+            if let m = p.estimateMinutes { bits.append("Time → ~\(TimeText.minutes(m))") }
             if let v = p.title { bits.append("Rename → “\(v)”") }
             if p.details != nil { bits.append("New details") }
             if let v = p.note { bits.append("Note: \(v)") }

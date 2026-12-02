@@ -39,14 +39,20 @@ Email is a UI-only feature. The agent has no access to it.
 |---|---|
 | `Models.swift` | Value types. **[V2]** `Ownership` (personId, share %, responsibility); `TrackedTask.owners`; `Person.email`; `Meeting.attachments`; `ImageAttachment`. Every type has a tolerant `init(from:)` so V1 files decode, with `ownerId` becoming `owners`. |
 | `Store.swift` | Persistence and lookups. **[V2]** Uses `tracker-v2.json` and imports V1 data once. Ownership-aware views. Saving and deleting attachments. `recordEmailShare`. `apply(...)` with an `images:` parameter. |
-| `Gemini.swift` | Keychain and the REST client. **[V2]** Errors for 404, 429 and 503 tell you to switch model. |
+| `Gemini.swift` | Keychain and the REST client. **[V2]** Errors for 404, 429 and 503 tell you to switch model. Every request carries a `GeminiUsage.Feature` label and is recorded in `gemini-usage.json`. `thoughts(in:)` extracts thought-summary parts. |
 | `Agent.swift` | The agent loop and tools. **[V2]** Images in the first user turn, an `owners[]` tool schema, ownership validation and updated prompt rules. |
 | `IngestView.swift` | **[V2]** `ImageLoader` (downscale and JPEG encode), image strip, Import Files (multiple text and image files), Paste Image, drop zone. |
 | `EmailComposerView` (in `EmailView.swift`) | **[V2]** Pick tasks, preview, then open a mailto draft or copy the text. |
 | `TaskViews.swift` | **[V2]** Owners editor (picker, %, responsibility, email, remove, add, split evenly); rows show "Rahul 70%, You 30%"; email buttons on section headers. |
 | `ContentView.swift` | **[V2]** Others' Tasks grouped by first owner who isn't you, with section IDs set to person IDs for email. |
 | `OtherViews.swift` | **[V2]** Meeting image gallery, email field in People, Email tasks… action. |
-| `App.swift`, `build.sh`, `scripts/` | Unchanged from V1. |
+| `FocusTimer.swift` | Countdown timer (`FocusTimer`, persisted in UserDefaults `focusTimerSession`), `TimeEstimator` (one-shot Gemini JSON call for a single task's estimate), `DeletePrompt` + `.doubleConfirm` (confirmation dialog followed by an "Are you sure?" alert), `TimerBanner` and `TimerControls`. |
+| `Planner.swift` | `PlanDefaults` (hours, lunch and reminders in UserDefaults), the scheduler as a `Store` extension (`ensureTodayPlan`, `updatePlan`, `replan`, `schedule`, `planCandidates`, `followUps`, `carriedOverIds`, `movePlanTask`), and `PlanNotifier` (UNCalendarNotificationTrigger per block, replaced on every change). |
+| `PlanView.swift` | The Plan My Day page: summary, banners, timeline cards, Doesn't fit / Not today / Blocked lists, `MeetingEditor` and `HoursEditor`. |
+| `ContentView.swift` (sidebar bottom) | Timer banner, then the prominent **Process Meeting Notes** button, then a **Settings** row (`SettingsLink`). The File menu command "Process Meeting Notes…" (⇧⌘N, in `App.swift`) posts `.openProcessNotes`, which opens the same sheet. |
+| `GeminiQuotaSection` (OtherViews.swift) | Today's usage from `GeminiUsage`, counted from midnight `America/Los_Angeles`, when free-tier daily quotas reset. Requests per model; tokens in, out and thought; 429 count; last-minute requests and tokens. User-entered limits are stored per model in UserDefaults (`quotaRPD.<model>`, `quotaTPM.<model>`), because the API exposes no remaining-quota endpoint. |
+| `App.swift` | Creates `Store` and `FocusTimer` together and injects both as environment objects. |
+| `build.sh`, `scripts/` | `build.sh` loads `.env`; `--set-key` copies `GEMINI_API_KEY` into the Keychain. |
 
 ## Data model
 
@@ -57,11 +63,40 @@ StoreData                                   (tracker-v2.json)
 │                            owners: [Ownership] [V2]   ← replaces ownerId
 │                                └ personId, share: Int? (0–100), responsibility
 │                            status, priority, dueDate?, blockedBy: [task id],
-│                            meetingIds[], notes[], timestamps
+│                            meetingIds[], notes[], timestamps,
+│                            estimateMinutes?, timeSpent (s), deletedAt?,
+│                            estimateInfo?: {minutes, reason, thoughts, source, model, date, meetingTitle?}
+├── deletedTasks: [TrackedTask]   Recently Deleted (restorable)
+├── plans: [DayPlan]         id "yyyy-MM-dd", dayStart/dayEnd, lunchStart/lunchEnd (minutes after midnight),
+│                            meetings: [PlanMeeting], blocks: [PlanBlock], overflow, manualOrder,
+│                            skipped, credited (minutes worked per task), plannedAt. 14 days kept.
 ├── meetings: [Meeting]      id, title, date, text, summary, changeCount,
-│                            attachments: [file name] [V2]
+│                            attachments: [file name] [V2], model, geminiCalls, reasoning
 └── nextNumber
 ```
+
+### Deletion
+
+Deleted tasks move from `tasks` to `deletedTasks` and get a `deletedAt` time. Because every lookup and view reads only `tasks`, a deleted task disappears everywhere, including from blocker lists and agent search, without any filtering code. Other tasks keep their `blockedBy` links to it, so restoring brings the dependencies back. `purgeTasks` removes the task for good and clears those links. Both deleting and purging go through `.doubleConfirm`.
+
+### Timer
+
+`FocusTimer.Session` = {taskId, total, endDate?, pausedRemaining?}. While running, the time left is `endDate − now`. While paused, it is `pausedRemaining`. The view refreshes every 0.5 s. Each change to the session is saved to UserDefaults, so the countdown continues after a relaunch. If it ran out while the app was closed, it completes on the next launch. At zero: `store.logTime` adds the time to `timeSpent` and writes a history note, then a user notification, the "Glass" sound and a dock bounce follow, and the "Time's up" alert appears. Stop logs the time elapsed so far. If the task is deleted while its timer runs, the timer is cancelled without logging.
+
+### Day planning
+
+The scheduler is deterministic and runs locally; Gemini is used only for missing estimates. That keeps re-planning instant and predictable. `schedule(plan, now)`:
+
+1. `startMin` = now rounded up to 5 minutes, limited to the working hours. For a future day it's the day start, and a past day is frozen.
+2. **History:** task and check-in blocks that started before `startMin` are kept and cut at `startMin`. The cut part of a block running right now is added to `credited[task]`.
+3. **Fixed:** lunch and meetings.
+4. **Check-in:** if anyone needs checking on and there was no check-in earlier today, a block of 5 + 5 × people minutes (at most 30) goes into the first free time after lunch. If nothing fits there, it takes the last gap that fits.
+5. **Tasks:** `planCandidates` (my open tasks, not skipped, not blocked by someone else), sorted by the key [manual order, carried over, someone waiting on me, overdue, due today, in progress, −priority, days to due, number]. Each task needs `max(min(est, 15), est − max(timer minutes, credited))` minutes, rounded up to 5. These are packed in order into the free gaps. Pieces shorter than 15 minutes aren't created. Whatever is left goes to `overflow`.
+6. Back-to-back pieces of the same task are joined, split tasks are numbered "part i of n", and gaps of 10 minutes or more become `free` blocks.
+
+**Carry-over:** `carriedOverIds(before:)` looks at the most recent earlier plan. Its task blocks whose task is still open come first in the new day and are tagged. `ensureTodayPlan` runs on appear, on `NSCalendarDayChanged` (midnight) and when the app becomes active (e.g. after the Mac wakes). It only creates a plan if today's doesn't exist, so a plan you've adjusted is never rebuilt behind your back.
+
+**Automatic re-plans:** adding, editing or removing a meeting; changing hours or lunch; ticking a task done in the plan; Not Today / Add Back; Move Earlier/Later; Gemini estimates. Re-plan from Now covers missed slots and tasks created after the plan was made; banners show when either applies.
 
 ### Ownership rules
 
@@ -110,6 +145,7 @@ Unchanged from V1. It runs at most 30 steps and appends the model's content verb
 | `get_task` | Returns `owners[]`. |
 | `create_task(title, owners[], …)` | `owners` is required: `[{name, share_percent?, responsibility?}]`. |
 | `update_task(task_key, owners[]?, …)` | `owners` replaces the whole owner list. |
+| `create_task` / `update_task` `estimate_minutes` | Integer from 1 to 2400, clamped to at least 5. Required on create. Prompt rule 8 asks for hands-on effort, not calendar time. |
 | `add_dependency`, `remove_dependency`, `add_person`, `finish` | Unchanged. |
 
 `parseOwners` checks each owner before a change is staged:
@@ -158,10 +194,25 @@ Design rules:
 - The address is saved only after you open a draft for that person. It can also be edited in People.
 - Email addresses are checked with a simple regex before Open in Mail App is enabled.
 
+## Gemini calls
+
+| Call site | Feature label | Request | Response used |
+|---|---|---|---|
+| `MeetingAgent.run` (Agent.swift) | `meeting_agent` | System prompt + conversation + tool declarations, `thinkingConfig.includeThoughts`. One request per step, at most 30. | `functionCall` parts are executed as tools. Text is used as a fallback summary. `thought` parts are collected as "Step n: …" in `reasoning`. The whole content is echoed back to keep thought signatures. |
+| `TimeEstimator.suggest` (FocusTimer.swift) | `time_estimate` | One prompt with task title, owners and details. `responseMimeType: application/json`, `includeThoughts`. | `{minutes, reason}` from the non-thought text; thought parts become `EstimateInfo.thoughts` |
+| `GeminiClient.listModels` | `list_models` | GET `/models` | Model names, used by Settings and `pickDefault` |
+
+**Where estimates come from:** for `create_task`, `estimate_minutes` and `estimate_reason` are required. For `update_task` they're optional, and the reason is stored only when minutes are given. `Store.apply` turns them into `EstimateInfo(source: .meetingAgent, model, meetingTitle)`. The ✨ button and Plan My Day's "Estimate with Gemini" store the estimator's `EstimateInfo(source: .estimateButton)`. Changing the minutes by hand keeps `estimateInfo`, so the UI can show "you changed it".
+
+**Usage log:** `GeminiUsage.shared` is thread-safe with an NSLock and is written to disk after each call. It records feature, model, HTTP status (0 = network error) and `usageMetadata` token counts (prompt, candidates, thoughts). It never records prompts or responses. It posts `.geminiUsageChanged`, which refreshes Settings.
+
+**Verified:** in a sandbox run on a copy of real data, `gemini-3.5-flash-lite` made 4 calls, created 4 tasks, each with an estimate and a reason, and returned no thoughts. `gemini-3.5-flash` made 6 calls and returned 6 thought summaries (≈6.5k characters) saved on the meeting. The log recorded 10 agent calls and 1 estimator call.
+
 ## External dependencies
 
 | Dependency | Details |
 |---|---|
 | Gemini REST API | `generateContent` with text and `inlineData` parts |
+| Notifications | `UserNotifications` for the "Time's up" alert. Permission is requested on the first timer start. |
 | Mail | Default mail client via a `mailto:` URL. Nothing is sent from the app. |
 | Third-party packages | None |

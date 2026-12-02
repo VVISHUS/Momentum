@@ -327,7 +327,8 @@ struct IngestView: View {
                 Button(count == 0 ? "Save Meeting Only" : "Apply \(count) Change\(count == 1 ? "" : "s")") {
                     store.apply(agent.changes.filter(\.accepted),
                                 meetingTitle: title.isEmpty ? "Meeting \(DateFormat.ymd.string(from: date))" : title,
-                                meetingDate: date, text: text, summary: agent.summary, images: images)
+                                meetingDate: date, text: text, summary: agent.summary, images: images,
+                                model: agent.model, geminiCalls: agent.geminiCalls, reasoning: agent.reasoning.joined(separator: "\n\n"))
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)

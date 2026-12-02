@@ -184,10 +184,52 @@ final class Store: ObservableObject {
         data.tasks[i].updatedAt = Date()
     }
 
+    // MARK: Recently Deleted
+
+    var deletedTasks: [TrackedTask] {
+        data.deletedTasks.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+    }
+
+    /// Moves a task to Recently Deleted. Dependency links are kept so a restore brings them back;
+    /// while deleted, lookups (`task(_:)`) don't find it, so it never shows up as a blocker.
     func deleteTask(_ id: UUID) {
+        guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
         var d = data
-        d.tasks.removeAll { $0.id == id }
-        for i in d.tasks.indices { d.tasks[i].blockedBy.removeAll { $0 == id } }
+        var t = d.tasks.remove(at: i)
+        t.deletedAt = Date()
+        d.deletedTasks.append(t)
+        data = d
+    }
+
+    func restoreTask(_ id: UUID) {
+        guard let i = data.deletedTasks.firstIndex(where: { $0.id == id }) else { return }
+        var d = data
+        var t = d.deletedTasks.remove(at: i)
+        t.deletedAt = nil
+        t.notes.append(TaskNote(text: "Restored from Recently Deleted"))
+        t.updatedAt = Date()
+        d.tasks.append(t)
+        data = d
+    }
+
+    /// Permanently removes deleted tasks and every link to them.
+    func purgeTasks(_ ids: Set<UUID>) {
+        var d = data
+        d.deletedTasks.removeAll { ids.contains($0.id) }
+        for i in d.tasks.indices { d.tasks[i].blockedBy.removeAll { ids.contains($0) } }
+        for i in d.deletedTasks.indices { d.deletedTasks[i].blockedBy.removeAll { ids.contains($0) } }
+        data = d
+    }
+
+    // MARK: Timer
+
+    /// Adds focused time from the timer to a task's total and history.
+    func logTime(_ seconds: TimeInterval, to id: UUID, finished: Bool) {
+        guard seconds >= 1, let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        var d = data
+        d.tasks[i].timeSpent += seconds
+        d.tasks[i].notes.append(TaskNote(text: "\(finished ? "Finished" : "Stopped") timer after \(TimeText.spent(seconds)) of focus"))
+        d.tasks[i].updatedAt = Date()
         data = d
     }
 
@@ -242,9 +284,16 @@ final class Store: ObservableObject {
     /// Applies the accepted proposals in a single write. Returns the number of changes applied.
     @discardableResult
     func apply(_ changes: [ProposedChange], meetingTitle: String, meetingDate: Date, text: String,
-               summary: String, images: [ImageAttachment]) -> Int {
+               summary: String, images: [ImageAttachment],
+               model: String = "", geminiCalls: Int = 0, reasoning: String = "") -> Int {
         var d = data
         var meeting = Meeting(title: meetingTitle, date: meetingDate, text: text, summary: summary, changeCount: 0)
+        meeting.model = model
+        meeting.geminiCalls = geminiCalls
+        meeting.reasoning = reasoning
+        func estimateInfo(_ minutes: Int, _ reason: String) -> EstimateInfo {
+            EstimateInfo(minutes: minutes, reason: reason, source: .meetingAgent, model: model, meetingTitle: meetingTitle)
+        }
         meeting.attachments = saveAttachments(images, meetingId: meeting.id)
         var newIds: [String: UUID] = [:]
         var applied = 0
@@ -296,6 +345,8 @@ final class Store: ObservableObject {
                 t.status = draft.status
                 t.priority = draft.priority
                 t.dueDate = draft.due
+                t.estimateMinutes = draft.estimateMinutes
+                if let m = draft.estimateMinutes { t.estimateInfo = estimateInfo(m, draft.estimateReason) }
                 t.meetingIds = [meeting.id]
                 t.notes = [TaskNote(text: "Created from \(source)\(evidenceSuffix(c.evidence))")]
                 d.tasks.append(t)
@@ -312,6 +363,10 @@ final class Store: ObservableObject {
             if let v = patch.status { d.tasks[i].status = v }
             if let v = patch.priority { d.tasks[i].priority = v }
             if patch.clearDue { d.tasks[i].dueDate = nil } else if let v = patch.due { d.tasks[i].dueDate = v }
+            if let v = patch.estimateMinutes {
+                d.tasks[i].estimateMinutes = v
+                d.tasks[i].estimateInfo = estimateInfo(v, patch.estimateReason)
+            }
             touch(i, "\(patch.note ?? "Updated") (from \(source))\(evidenceSuffix(c.evidence))")
             applied += 1
         }
