@@ -1,0 +1,52 @@
+{
+  "name": "momentum",
+  "productName": "Momentum",
+  "version": "2.0.0",
+  "description": "Personal task tracker that turns meeting notes into tasks with Gemini",
+  "type": "module",
+  "main": "main.cjs",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/",
+    "dist:win": "electron-builder --win nsis zip --x64 --arm64",
+    "dist:win-x64": "electron-builder --win nsis zip --x64"
+  },
+  "dependencies": {
+    "htm": "3.1.1",
+    "preact": "10.24.3"
+  },
+  "build": {
+    "appId": "org.momentum.tracker",
+    "productName": "Momentum",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "src/**/*",
+      "node_modules/preact/**/*",
+      "node_modules/htm/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "artifactName": "Momentum-${version}-win-${arch}-portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Momentum",
+      "artifactName": "Momentum-Setup-${version}-${arch}.${ext}"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "Momentum"
+}

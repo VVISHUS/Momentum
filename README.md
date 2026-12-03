@@ -18,6 +18,10 @@ A personal macOS task tracker that turns meeting notes into tasks. Paste minutes
 | Recently Deleted | Deleting a task (button, ⌫ or right-click) asks twice before it moves to **Recently Deleted**. There each task shows when it was deleted, and you can restore it (its dependencies come back) or delete it permanently, which also asks twice. **Empty** clears the whole list. |
 | Separate data file | V2 uses `tracker-v2.json`. On first launch it imports V1's `tracker.json`. V1's file is never modified. |
 
+## Windows version
+
+A Windows build lives in [windows/](windows/). It is an Electron app with the same features and the same data file format, so `tracker-v2.json` can be moved between a Mac and a PC (Settings → Data → Export / Import). See [windows/README.md](windows/README.md) for install and build steps.
+
 ## Build and run
 
 ```bash

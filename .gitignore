@@ -10,8 +10,11 @@
 xcuserdata/
 DerivedData/
 
-# Built app (rebuild with ./build.sh)
+# Built app (rebuild with ./build.sh, or npm run dist:win in windows/)
 dist/
+
+# Windows (Electron) dependencies
+node_modules/
 
 # macOS
 .DS_Store

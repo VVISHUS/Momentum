@@ -209,6 +209,22 @@ Design rules:
 
 **Verified:** in a sandbox run on a copy of real data, `gemini-3.5-flash-lite` made 4 calls, created 4 tasks, each with an estimate and a reason, and returned no thoughts. `gemini-3.5-flash` made 6 calls and returned 6 thought summaries (≈6.5k characters) saved on the meeting. The log recorded 10 agent calls and 1 estimator call.
 
+## Windows port
+
+[windows/](windows/) is an Electron port of the same design. Each Swift file has a JavaScript counterpart:
+
+| macOS (Swift) | Windows (JavaScript) |
+| --- | --- |
+| Models.swift, Store.swift | src/model.js |
+| Planner.swift | src/planner.js |
+| Agent.swift, TimeEstimator | src/agent.js |
+| FocusTimer.swift | src/timer.js |
+| Gemini.swift (REST client, usage log) | main.cjs |
+| Keychain | Electron `safeStorage` (Windows DPAPI) in main.cjs |
+| SwiftUI views | src/ui/*.js (Preact + htm, no build step) |
+
+The UI process has no Node.js access. It talks to the main process only through the small API in `preload.cjs`. The API key never reaches the UI. The JSON file matches the Swift encoder exactly: uppercase UUIDs, ISO-8601 dates without milliseconds, and the planner's `credited` map stored as a flat `[id, minutes, …]` array. Day plans use the same algorithm, and produce the same blocks for the same data and time. Plan reminders are in-app notifications, so they need Momentum to be running. `windows/test/core.test.js` covers the logic.
+
 ## External dependencies
 
 | Dependency | Details |
