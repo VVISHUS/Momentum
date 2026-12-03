@@ -21,11 +21,53 @@ struct TaskBoardView: View {
     @State private var deletePrompt: DeletePrompt?
     @EnvironmentObject private var timer: FocusTimer
 
+    // Search, filters (reset per page) and sort (remembered).
+    @State private var query = ""
+    @State private var priorities: Set<Priority> = []
+    @State private var created: CreatedFilter = .any
+    @State private var duration: DurationFilter = .any
+    @AppStorage("taskSort") private var sort: TaskSort = .standard
+
     private var isEmpty: Bool { sections.allSatisfy { $0.tasks.isEmpty } }
 
+    private var filtersActive: Bool {
+        !query.trimmingCharacters(in: .whitespaces).isEmpty || !priorities.isEmpty || created != .any || duration != .any
+    }
+
+    /// Sections after search, filters and sort.
+    private var shown: [TaskSection] {
+        sections.map { TaskSection(id: $0.id, title: $0.title, tasks: sort.apply(filter($0.tasks))) }
+    }
+
+    private func filter(_ tasks: [TrackedTask]) -> [TrackedTask] {
+        let words = query.lowercased().split(separator: " ").map(String.init)
+        return tasks.filter { t in
+            if !priorities.isEmpty && !priorities.contains(t.priority) { return false }
+            if !created.matches(t.createdAt) { return false }
+            if !duration.matches(t.estimateMinutes) { return false }
+            if !words.isEmpty {
+                // Matches title, key, details and owner names ("rahul", "t-12", "gpu").
+                let haystack = ([t.title, t.key, t.details] + t.ownerIds.compactMap { store.person($0)?.name })
+                    .joined(separator: " ").lowercased()
+                if !words.allSatisfy(haystack.contains) { return false }
+            }
+            return true
+        }
+    }
+
+    private func clearFilters() {
+        query = ""
+        priorities = []
+        created = .any
+        duration = .any
+    }
+
     var body: some View {
+        let shown = shown
+        let total = sections.reduce(0) { $0 + $1.tasks.count }
+        let visible = shown.reduce(0) { $0 + $1.tasks.count }
         List(selection: $selection) {
-            ForEach(sections.filter { !$0.tasks.isEmpty }) { section in
+            ForEach(shown.filter { !$0.tasks.isEmpty }) { section in
                 Section {
                     ForEach(section.tasks) { task in
                         TaskRow(task: task).tag(task.id)
@@ -58,8 +100,20 @@ struct TaskBoardView: View {
         .overlay {
             if isEmpty {
                 ContentUnavailableView(emptyTitle, systemImage: "checklist", description: Text(emptyMessage))
+            } else if visible == 0 {
+                ContentUnavailableView {
+                    Label("No matching tasks", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("Nothing here matches your search or filters.")
+                } actions: {
+                    Button("Clear Filters", action: clearFilters)
+                }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            filterBar(visible: visible, total: total)
+        }
+        .searchable(text: $query, placement: .toolbar, prompt: "Search tasks or people")
         .navigationTitle(title)
         .inspector(isPresented: $showInspector) {
             Group {
@@ -103,6 +157,80 @@ struct TaskBoardView: View {
 }
 
 extension TaskBoardView {
+    fileprivate func filterBar(visible: Int, total: Int) -> some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(Priority.allCases.reversed()) { p in
+                    Toggle(p.label, isOn: Binding(
+                        get: { priorities.contains(p) },
+                        set: { if $0 { priorities.insert(p) } else { priorities.remove(p) } }))
+                }
+                if !priorities.isEmpty {
+                    Divider()
+                    Button("Any Priority") { priorities = [] }
+                }
+            } label: {
+                chip("flag", priorities.isEmpty ? "Priority" : Priority.allCases.reversed().filter(priorities.contains).map(\.label).joined(separator: ", "),
+                     active: !priorities.isEmpty)
+            }
+
+            Menu {
+                Picker("Created", selection: $created) {
+                    ForEach(CreatedFilter.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                chip("calendar.badge.plus", created == .any ? "Created" : created.label, active: created != .any)
+            }
+
+            Menu {
+                Picker("Suggested time", selection: $duration) {
+                    ForEach(DurationFilter.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                chip("timer", duration == .any ? "Time" : duration.label, active: duration != .any)
+            }
+
+            if filtersActive {
+                Button("Clear", action: clearFilters)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
+
+            Spacer()
+
+            if filtersActive {
+                Text("\(visible) of \(total)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+
+            Menu {
+                Picker("Sort by", selection: $sort) {
+                    ForEach(TaskSort.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                chip("arrow.up.arrow.down", "Sort: \(sort.shortLabel)", active: sort != .standard)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+    }
+
+    private func chip(_ icon: String, _ text: String, active: Bool) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(active ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
+            .foregroundStyle(active ? Color.accentColor : Color.primary)
+    }
+
     fileprivate func askDelete(_ task: TrackedTask) {
         deletePrompt = .moveToDeleted(task) {
             if selection == task.id { selection = nil }
@@ -582,5 +710,105 @@ struct EstimateInfoView: View {
     private var provenance: String {
         let from = info.source == .meetingAgent ? "From meeting notes" + (info.meetingTitle.map { " “\($0)”" } ?? "") : "Asked from the task"
         return "\(from) · \(info.model) · \(info.date.formatted(date: .abbreviated, time: .shortened))"
+    }
+}
+
+// MARK: - Filter and sort options
+
+enum CreatedFilter: String, CaseIterable, Identifiable {
+    case any, today, week, month, older
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .any: return "Any time"
+        case .today: return "Created today"
+        case .week: return "Last 7 days"
+        case .month: return "Last 30 days"
+        case .older: return "Older than 30 days"
+        }
+    }
+    func matches(_ date: Date) -> Bool {
+        let cal = Calendar.current
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: Date())).day ?? 0
+        switch self {
+        case .any: return true
+        case .today: return days == 0
+        case .week: return days < 7
+        case .month: return days < 30
+        case .older: return days >= 30
+        }
+    }
+}
+
+enum DurationFilter: String, CaseIterable, Identifiable {
+    case any, quick, short, long, none
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .any: return "Any length"
+        case .quick: return "Up to 30 min"
+        case .short: return "30 min – 2 h"
+        case .long: return "Over 2 h"
+        case .none: return "No suggested time"
+        }
+    }
+    func matches(_ minutes: Int?) -> Bool {
+        switch self {
+        case .any: return true
+        case .none: return minutes == nil
+        case .quick: return minutes.map { $0 <= 30 } ?? false
+        case .short: return minutes.map { $0 > 30 && $0 <= 120 } ?? false
+        case .long: return minutes.map { $0 > 120 } ?? false
+        }
+    }
+}
+
+enum TaskSort: String, CaseIterable, Identifiable {
+    case standard, priority, due, newest, oldest, shortest, longest, title
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .standard: return "Default (page order)"
+        case .priority: return "Priority (urgent first)"
+        case .due: return "Due date (soonest first)"
+        case .newest: return "Created (newest first)"
+        case .oldest: return "Created (oldest first)"
+        case .shortest: return "Suggested time (shortest first)"
+        case .longest: return "Suggested time (longest first)"
+        case .title: return "Name (A–Z)"
+        }
+    }
+    var shortLabel: String {
+        switch self {
+        case .standard: return "Default"
+        case .priority: return "Priority"
+        case .due: return "Due date"
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .shortest: return "Shortest"
+        case .longest: return "Longest"
+        case .title: return "Name"
+        }
+    }
+
+    func apply(_ tasks: [TrackedTask]) -> [TrackedTask] {
+        switch self {
+        case .standard:
+            return tasks
+        case .priority:
+            return tasks.sorted { ($0.priority.rank, -$0.number) > ($1.priority.rank, -$1.number) }
+        case .due:
+            return tasks.sorted { ($0.dueDate ?? .distantFuture, $0.number) < ($1.dueDate ?? .distantFuture, $1.number) }
+        case .newest:
+            return tasks.sorted { $0.createdAt > $1.createdAt }
+        case .oldest:
+            return tasks.sorted { $0.createdAt < $1.createdAt }
+        case .shortest:
+            return tasks.sorted { ($0.estimateMinutes ?? Int.max, $0.number) < ($1.estimateMinutes ?? Int.max, $1.number) }
+        case .longest:
+            return tasks.sorted { ($0.estimateMinutes ?? -1, -$0.number) > ($1.estimateMinutes ?? -1, -$1.number) }
+        case .title:
+            return tasks.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
     }
 }

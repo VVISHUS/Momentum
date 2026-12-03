@@ -71,8 +71,14 @@ PLIST
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1
 echo "Built $APP"
 
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 if [ "${1:-}" = "--install" ]; then
+  pkill -f "Momentum.app/Contents/MacOS/Momentum" 2>/dev/null && sleep 1 || true  # data is saved on every change
   rm -rf /Applications/Momentum.app
   cp -R "$APP" /Applications/
-  echo "Installed to /Applications/Momentum.app"
+  # Keep a single copy on the Mac so Launchpad/Apps and Spotlight show Momentum only once.
+  "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
+  rm -rf "$APP"
+  "$LSREGISTER" -f /Applications/Momentum.app >/dev/null 2>&1 || true
+  echo "Installed to /Applications/Momentum.app (build copy removed)"
 fi

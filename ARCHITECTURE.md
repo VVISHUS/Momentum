@@ -51,6 +51,7 @@ Email is a UI-only feature. The agent has no access to it.
 | `PlanView.swift` | The Plan My Day page: summary, banners, timeline cards, Doesn't fit / Not today / Blocked lists, `MeetingEditor` and `HoursEditor`. |
 | `ContentView.swift` (sidebar bottom) | Timer banner, then the prominent **Process Meeting Notes** button, then a **Settings** row (`SettingsLink`). The File menu command "Process Meeting Notes…" (⇧⌘N, in `App.swift`) posts `.openProcessNotes`, which opens the same sheet. |
 | `GeminiQuotaSection` (OtherViews.swift) | Today's usage from `GeminiUsage`, counted from midnight `America/Los_Angeles`, when free-tier daily quotas reset. Requests per model; tokens in, out and thought; 429 count; last-minute requests and tokens. User-entered limits are stored per model in UserDefaults (`quotaRPD.<model>`, `quotaTPM.<model>`), because the API exposes no remaining-quota endpoint. |
+| `TaskViews.swift` (filter bar) | `TaskBoardView` filters and sorts its sections in memory: `.searchable` text (title, key, details, owner names; all words must match), `Set<Priority>`, `CreatedFilter`, `DurationFilter`. `TaskSort` is kept in `@AppStorage("taskSort")`; `.standard` keeps the page's own order (e.g. Focus groups). Filters live in `@State` and reset per page. |
 | `App.swift` | Creates `Store` and `FocusTimer` together and injects both as environment objects. |
 | `build.sh`, `scripts/` | `build.sh` loads `.env`; `--set-key` copies `GEMINI_API_KEY` into the Keychain. |
 

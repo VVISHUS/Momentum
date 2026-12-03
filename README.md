@@ -22,10 +22,11 @@ A personal macOS task tracker that turns meeting notes into tasks. Paste minutes
 
 ```bash
 cp .env.example .env  # optional: local settings, gitignored
-./build.sh            # builds dist/Momentum.app
-./build.sh --install  # also copies it to /Applications (replacing V1 there)
-open dist/Momentum.app
+./build.sh --install  # builds, quits a running Momentum, installs to /Applications
+open -a Momentum
 ```
+
+`--install` removes the build copy in `dist/` afterwards, so only one Momentum appears in Launchpad/Apps and Spotlight. Plain `./build.sh` leaves the app in `dist/` for testing. Run `--install` afterwards to replace the installed copy.
 
 Requirements:
 
@@ -128,6 +129,18 @@ Why not Apple's Clock app? macOS has no public API that lets another app start a
 4. Only one timer runs at a time. Starting a timer on another task stops the current one and logs its time.
 
 The first time you start a timer, macOS asks whether Momentum may send notifications. Allow it to get the "Time's up" alert when the app is in the background.
+
+### Search, filter and sort
+
+Every task list (Focus, My Tasks, Waiting on…, Others' Tasks, All Open, Done & Cancelled) has:
+
+- **Search** (top right): matches the task name, key (T-12), details and owner names. Several words must all match, e.g. `rahul gpu`.
+- **Priority:** pick one or more of Urgent, High, Medium, Low.
+- **Created:** today, last 7 days, last 30 days, or older than 30 days.
+- **Time:** suggested time up to 30 min, 30 min–2 h, over 2 h, or none.
+- **Sort:** default page order, priority, due date, newest or oldest created, shortest or longest suggested time, or name A–Z. Your sort choice is remembered; filters reset when you switch pages.
+
+While filters are on, the bar shows "N of M" and a **Clear** button.
 
 ### Views
 
